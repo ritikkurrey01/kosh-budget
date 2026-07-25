@@ -161,6 +161,7 @@
   </div>
 
   <div class="tabs" id="tabs"></div>
+  <div id="layoutPanel" style="display:none;"></div>
   <div id="content"></div>
 </div>
 
@@ -186,16 +187,9 @@ const DEFAULT_ACCOUNTS = [
   {id:'acc1', name:'Cash', color:'#C9A667', type:'standard', openingBalance:0},
   {id:'acc2', name:'Bank Account', color:'#8FB4CE', type:'standard', openingBalance:0},
 ];
-const DEFAULT_METHODS = [
-  {id:'m1', name:'Cash'},
-  {id:'m2', name:'Debit Card'},
-  {id:'m3', name:'Credit Card'},
-  {id:'m4', name:'UPI'},
-  {id:'m5', name:'Bank Transfer'},
-];
 const INCOME_SOURCES = ['Salary','Freelance','Business','Investments','Interest','Gift','Refund','Other'];
 
-let state = { categories: DEFAULT_CATEGORIES, accounts: DEFAULT_ACCOUNTS, paymentMethods: DEFAULT_METHODS, monthly: {}, transactions: [], recurringTemplates: [], updatedAt: 0 };
+let state = { categories: DEFAULT_CATEGORIES, accounts: DEFAULT_ACCOUNTS, monthly: {}, transactions: [], recurringTemplates: [], updatedAt: 0 };
 let selectedMonth = monthKeyOf(new Date());
 let currentTab = 'overview';
 let txType = 'expense'; // 'expense' | 'income' — which form is showing in the ledger tab
@@ -363,14 +357,38 @@ function migrateState(parsed){
     state.categories = parsed.categories.map(c => ({parentId:null, ...c}));
   }
   if(parsed.accounts?.length) state.accounts = parsed.accounts.map(a => ({type:'standard', openingBalance:0, ...a}));
-  if(parsed.paymentMethods?.length) state.paymentMethods = parsed.paymentMethods;
   if(parsed.monthly) state.monthly = parsed.monthly;
   if(parsed.transactions) state.transactions = parsed.transactions;
+  // Accounts and payment methods used to be separate lists — fold any legacy payment methods
+  // into the accounts list (as plain standard accounts, skipping name collisions), and for any
+  // transaction that only had a methodId, point it at the matching merged account instead.
+  if(parsed.paymentMethods?.length){
+    const existingNames = new Set(state.accounts.map(a=>a.name.toLowerCase()));
+    const methodIdToAccountId = {};
+    parsed.paymentMethods.forEach(m=>{
+      const existing = state.accounts.find(a=>a.name.toLowerCase()===m.name.toLowerCase());
+      if(existing){ methodIdToAccountId[m.id] = existing.id; return; }
+      const newAcc = {id:uid(), name:m.name, color:SWATCHES[state.accounts.length % SWATCHES.length], type:'standard', openingBalance:0};
+      state.accounts.push(newAcc);
+      existingNames.add(m.name.toLowerCase());
+      methodIdToAccountId[m.id] = newAcc.id;
+    });
+    state.transactions.forEach(t=>{
+      if(!t.accountId && t.methodId && methodIdToAccountId[t.methodId]) t.accountId = methodIdToAccountId[t.methodId];
+      delete t.methodId;
+    });
+    (state.recurringTemplates||[]).forEach(r=>{
+      if(!r.accountId && r.methodId && methodIdToAccountId[r.methodId]) r.accountId = methodIdToAccountId[r.methodId];
+      delete r.methodId;
+    });
+  }
   // migrate old income-only recurring list into the unified recurringTemplates list
   if(parsed.recurringTemplates) state.recurringTemplates = parsed.recurringTemplates;
   else if(parsed.recurringIncome?.length){
-    state.recurringTemplates = parsed.recurringIncome.map(r => ({id:r.id||uid(), type:'income', source:r.source, amount:r.amount, accountId:null, methodId:null}));
+    state.recurringTemplates = parsed.recurringIncome.map(r => ({id:r.id||uid(), type:'income', source:r.source, amount:r.amount, accountId:null}));
   }
+  if(parsed.layout) state.layout = parsed.layout;
+  ensureLayout();
   if(parsed.updatedAt) state.updatedAt = parsed.updatedAt;
 }
 function load(){
@@ -381,6 +399,7 @@ function load(){
       migrateState(parsed);
     }
   }catch(e){ console.warn('no saved state yet'); }
+  ensureLayout();
   loadSyncConfig();
 }
 function save(){
@@ -424,7 +443,6 @@ function accountBalance(id){
   });
   return bal;
 }
-function methodName(id){ return state.paymentMethods.find(m=>m.id===id)?.name || '—'; }
 
 function carryForward(monthKey, memo){
   memo = memo || {};
@@ -433,20 +451,23 @@ function carryForward(monthKey, memo){
   const prevHasData = !!state.monthly[prevKey] || state.transactions.some(t=>t.date.slice(0,7)===prevKey);
   if(!prevHasData){ memo[monthKey]=0; return 0; }
   const prevIncome = state.transactions.filter(t=>(t.type||'expense')==='income' && t.date.slice(0,7)===prevKey).reduce((s,t)=>s+Number(t.amount||0),0);
-  const prevExpense = state.transactions.filter(t=>(t.type||'expense')==='expense' && t.date.slice(0,7)===prevKey).reduce((s,t)=>s+Number(t.amount||0),0);
+  const prevExpense = state.transactions.filter(t=>(t.type||'expense')==='expense' && t.date.slice(0,7)===prevKey && !isCreditAccount(t.accountId)).reduce((s,t)=>s+Number(t.amount||0),0);
   const prevCarry = carryForward(prevKey, memo);
   const result = prevIncome + prevCarry - prevExpense;
   memo[monthKey] = result;
   return result;
 }
 
-function getMonthData(){ return state.monthly[selectedMonth] || {income:0, allocations:{}}; }
+function getMonthData(){ return state.monthly[selectedMonth] || {allocations:{}}; }
 function txForMonth(){ return state.transactions.filter(t => t.date.slice(0,7) === selectedMonth); }
 function txType_(t){ return t.type || 'expense'; } // old transactions predate the type field
+function isCreditAccount(id){ if(!id) return false; const a = state.accounts.find(x=>x.id===id); return !!a && a.type==='credit'; }
 function expensesForMonth(){ return txForMonth().filter(t => txType_(t)==='expense'); }
+function budgetExpensesForMonth(){ return expensesForMonth().filter(t => !isCreditAccount(t.accountId)); } // cash-only expenses — excludes credit-card charges; used only for cash-flow figures (Net, carry-forward)
 function incomeForMonth(){ return txForMonth().filter(t => txType_(t)==='income'); }
 function actualIncomeTotal(){ return incomeForMonth().reduce((s,t)=>s+Number(t.amount||0),0); }
-function actualExpenseTotal(){ return expensesForMonth().reduce((s,t)=>s+Number(t.amount||0),0); }
+function actualExpenseTotal(){ return expensesForMonth().reduce((s,t)=>s+Number(t.amount||0),0); } // all spending, credit-card charges included — matches category envelopes
+function cashExpenseTotal(){ return budgetExpensesForMonth().reduce((s,t)=>s+Number(t.amount||0),0); } // cash that actually left an account this month
 function spentByCategory(){
   const map = {};
   expensesForMonth().forEach(t => { map[t.catId] = (map[t.catId]||0) + Number(t.amount); });
@@ -457,37 +478,81 @@ function incomeBySource(){
   incomeForMonth().forEach(t => { map[t.source||'Other'] = (map[t.source||'Other']||0) + Number(t.amount); });
   return map;
 }
+function totalBudgetFor(monthKey){
+  const income = state.transactions.filter(t=>(t.type||'expense')==='income' && t.date.slice(0,7)===monthKey).reduce((s,t)=>s+Number(t.amount||0),0);
+  return income + carryForward(monthKey);
+}
+function creditCardStats(){
+  return state.accounts.filter(a=>a.type==='credit').map(a=>{
+    const monthCharged = txForMonth().filter(t=>txType_(t)==='expense' && t.accountId===a.id).reduce((s,t)=>s+Number(t.amount||0),0);
+    const outstanding = Math.max(0, -accountBalance(a.id));
+    return {...a, monthCharged, outstanding};
+  });
+}
 
 /* ---------------- Actions ---------------- */
 function shiftMonth(delta){ selectedMonth = shiftMonthKey(selectedMonth, delta); renderAll(); }
 function setTab(t){ currentTab = t; renderAll(); }
 
-function setIncome(val){
-  const cur = state.monthly[selectedMonth] || {income:0, allocations:{}};
-  state.monthly[selectedMonth] = {...cur, income: Number(val)||0};
-  save(); renderAll();
-}
 function setAllocation(catId, val){
-  const cur = state.monthly[selectedMonth] || {income:0, allocations:{}};
+  const cur = state.monthly[selectedMonth] || {allocations:{}};
   state.monthly[selectedMonth] = {...cur, allocations:{...cur.allocations, [catId]: Number(val)||0}};
-  save(); renderAll();
-}
-function copyLastMonth(){
-  const prevKey = shiftMonthKey(selectedMonth,-1);
-  const prevData = state.monthly[prevKey];
-  if(!prevData) return;
-  state.monthly[selectedMonth] = {income: prevData.income, allocations: {...prevData.allocations}};
   save(); renderAll();
 }
 function distributeEvenly(){
   if(state.categories.length===0) return;
-  const md = getMonthData();
-  const each = Math.floor((md.income||0)/state.categories.length);
-  const allocations = {};
-  state.categories.forEach(c => allocations[c.id]=each);
-  state.monthly[selectedMonth] = {income: md.income||0, allocations};
+  const total = totalBudgetFor(selectedMonth);
+  const cats = leafCategories();
+  if(cats.length===0) return;
+  const each = Math.floor(total/cats.length);
+  const cur = state.monthly[selectedMonth] || {allocations:{}};
+  const allocations = {...cur.allocations};
+  cats.forEach(c => allocations[c.id]=each);
+  state.monthly[selectedMonth] = {...cur, allocations};
   save(); renderAll();
 }
+const TAB_META = [
+  {id:'overview', label:'Overview'},
+  {id:'categories', label:'Categories & Budget'},
+  {id:'accounts', label:'Accounts'},
+  {id:'transactions', label:'Transactions'},
+  {id:'analysis', label:'Analysis'},
+  {id:'sync', label:'Sync'},
+];
+const OVERVIEW_SECTIONS_META = [
+  {id:'budget', label:'Overall Budget'},
+  {id:'creditcards', label:'Credit Card Spends'},
+  {id:'buckets', label:'Bucket Progress'},
+  {id:'envelopes', label:'Category Envelopes'},
+];
+function ensureLayout(){
+  if(!state.layout) state.layout = {tabs:[], overviewSections:[]};
+  const tabIds = TAB_META.map(t=>t.id);
+  state.layout.tabs = (state.layout.tabs||[]).filter(id=>tabIds.includes(id));
+  tabIds.forEach(id=>{ if(!state.layout.tabs.includes(id)) state.layout.tabs.push(id); });
+  const secIds = OVERVIEW_SECTIONS_META.map(s=>s.id);
+  state.layout.overviewSections = (state.layout.overviewSections||[]).filter(id=>secIds.includes(id));
+  secIds.forEach(id=>{ if(!state.layout.overviewSections.includes(id)) state.layout.overviewSections.push(id); });
+}
+function moveTab(id, dir){
+  ensureLayout();
+  const arr = state.layout.tabs;
+  const i = arr.indexOf(id), j = i+dir;
+  if(i<0||j<0||j>=arr.length) return;
+  [arr[i],arr[j]] = [arr[j],arr[i]];
+  save(); renderAll();
+}
+function moveOverviewSection(id, dir){
+  ensureLayout();
+  const arr = state.layout.overviewSections;
+  const i = arr.indexOf(id), j = i+dir;
+  if(i<0||j<0||j>=arr.length) return;
+  [arr[i],arr[j]] = [arr[j],arr[i]];
+  save(); renderAll();
+}
+let showLayoutPanel = false;
+function toggleLayoutPanel(){ showLayoutPanel = !showLayoutPanel; renderAll(); }
+
 let pendingColor = SWATCHES[0];
 function pickColor(hex){ pendingColor = hex; renderAll(); }
 function addCategory(){
@@ -555,6 +620,23 @@ function setAccountOpeningBalance(id){
   const val = prompt(label, a.openingBalance||0);
   if(val!==null && !isNaN(Number(val))){ a.openingBalance = Number(val); save(); renderAll(); }
 }
+function setAccountBillDueDay(id){
+  const a = state.accounts.find(x=>x.id===id); if(!a || a.type!=='credit') return;
+  const val = prompt('Bill due day of the month (1–31, blank to clear)', a.billDueDay||'');
+  if(val===null) return;
+  if(val.trim()===''){ a.billDueDay = null; }
+  else {
+    const n = Number(val);
+    if(!isNaN(n) && n>=1 && n<=31) a.billDueDay = Math.round(n);
+    else { alert('Enter a day between 1 and 31.'); return; }
+  }
+  save(); renderAll();
+}
+function setAccountNote(id){
+  const a = state.accounts.find(x=>x.id===id); if(!a) return;
+  const val = prompt('Note for this account (e.g. last 4 digits, bank branch, purpose)', a.note||'');
+  if(val!==null){ a.note = val.trim(); save(); renderAll(); }
+}
 function deleteAccount(id){
   if(state.accounts.length<=1) return;
   state.accounts = state.accounts.filter(a=>a.id!==id);
@@ -571,25 +653,6 @@ function deleteAccount(id){
   save(); renderAll();
 }
 
-/* ---------------- Payment methods ---------------- */
-function addPaymentMethod(){
-  const el = document.getElementById('newMethodName');
-  const name = el.value.trim();
-  if(!name) return;
-  state.paymentMethods.push({id:uid(), name});
-  save(); renderAll();
-}
-function renamePaymentMethod(id){
-  const m = state.paymentMethods.find(x=>x.id===id); if(!m) return;
-  const name = prompt('Rename payment method', m.name);
-  if(name && name.trim()){ m.name = name.trim(); save(); renderAll(); }
-}
-function deletePaymentMethod(id){
-  state.paymentMethods = state.paymentMethods.filter(m=>m.id!==id);
-  state.transactions.forEach(t=>{ if(t.methodId===id) t.methodId=null; });
-  (state.recurringTemplates||[]).forEach(r=>{ if(r.methodId===id) r.methodId=null; });
-  save(); renderAll();
-}
 function setTxType(t){ txType = t; renderAll(); }
 function templateKey(r){
   if(r.type==='transfer') return 'transfer|'+r.fromAccountId+'>'+r.toAccountId;
@@ -633,23 +696,22 @@ function addTransaction(){
   }
 
   const accountId = document.getElementById('txAccount')?.value || null;
-  const methodId = document.getElementById('txMethod')?.value || null;
   if(txType==='income'){
     const source = (document.getElementById('txSource').value||'').trim();
     if(!source) return;
-    state.transactions.unshift({id:uid(), date, type:'income', source, amount, note, accountId, methodId});
+    state.transactions.unshift({id:uid(), date, type:'income', source, amount, note, accountId});
     tpl = {type:'income', source};
   } else {
     const catId = document.getElementById('txCat').value;
     if(!catId) return;
-    state.transactions.unshift({id:uid(), date, type:'expense', catId, amount, note, accountId, methodId});
+    state.transactions.unshift({id:uid(), date, type:'expense', catId, amount, note, accountId});
     tpl = {type:'expense', catId};
   }
   if(recurring){
     state.recurringTemplates = state.recurringTemplates || [];
     const key = templateKey(tpl);
     if(!state.recurringTemplates.some(r=>templateKey(r)===key)){
-      state.recurringTemplates.push({id:uid(), ...tpl, amount, accountId, methodId});
+      state.recurringTemplates.push({id:uid(), ...tpl, amount, accountId});
     }
   }
   save();
@@ -667,11 +729,11 @@ function addRecurringNow(id){
   if(!t) return;
   const date = selectedMonth === monthKeyOf(new Date()) ? todayISO() : `${selectedMonth}-01`;
   if(t.type==='income'){
-    state.transactions.unshift({id:uid(), date, type:'income', source:t.source, amount:t.amount, note:'Recurring', accountId:t.accountId, methodId:t.methodId});
+    state.transactions.unshift({id:uid(), date, type:'income', source:t.source, amount:t.amount, note:'Recurring', accountId:t.accountId});
   } else if(t.type==='transfer'){
     state.transactions.unshift({id:uid(), date, type:'transfer', fromAccountId:t.fromAccountId, toAccountId:t.toAccountId, amount:t.amount, note:'Recurring'});
   } else {
-    state.transactions.unshift({id:uid(), date, type:'expense', catId:t.catId, amount:t.amount, note:'Recurring', accountId:t.accountId, methodId:t.methodId});
+    state.transactions.unshift({id:uid(), date, type:'expense', catId:t.catId, amount:t.amount, note:'Recurring', accountId:t.accountId});
   }
   save(); renderAll();
 }
@@ -683,13 +745,13 @@ let txFilter = 'all';
 function setTxFilter(v){ txFilter = v; renderAll(); }
 function setTxSearch(v){ txSearch = v; renderAll(); }
 function exportTransactionsCSV(){
-  const rows = [['Date','Type','Category / Source','Amount','Account / From','To Account','Method','Note']];
+  const rows = [['Date','Type','Category / Source','Amount','Account / From','To Account','Note']];
   state.transactions.slice().sort((a,b)=>a.date.localeCompare(b.date)).forEach(t=>{
     const type = txType_(t);
     if(type==='transfer'){
-      rows.push([t.date, type, 'Transfer', t.amount, t.fromAccountId?accountName(t.fromAccountId):'', t.toAccountId?accountName(t.toAccountId):'', '', t.note||'']);
+      rows.push([t.date, type, 'Transfer', t.amount, t.fromAccountId?accountName(t.fromAccountId):'', t.toAccountId?accountName(t.toAccountId):'', t.note||'']);
     } else {
-      rows.push([t.date, type, type==='income' ? (t.source||'') : catFullName(t.catId), t.amount, t.accountId?accountName(t.accountId):'', '', t.methodId?methodName(t.methodId):'', t.note||'']);
+      rows.push([t.date, type, type==='income' ? (t.source||'') : catFullName(t.catId), t.amount, t.accountId?accountName(t.accountId):'', '', t.note||'']);
     }
   });
   const csv = rows.map(r => r.map(v => `"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
@@ -715,18 +777,41 @@ function renderAll(){
 }
 
 function renderTabs(){
+  ensureLayout();
   const dotColor = syncStatus==='connected' ? 'var(--green)' : syncStatus==='error' ? 'var(--rust)' : syncStatus==='connecting' ? 'var(--brass)' : 'var(--dim)';
-  const tabs = [
-    {id:'overview', label:'Overview'},
-    {id:'categories', label:'Categories & Budget'},
-    {id:'accounts', label:'Accounts & Methods'},
-    {id:'transactions', label:'Transactions'},
-    {id:'analysis', label:'Analysis'},
-    {id:'sync', label:`Sync <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotColor};margin-left:4px;"></span>`},
-  ];
+  const metaById = Object.fromEntries(TAB_META.map(t=>[t.id,t]));
+  const tabs = state.layout.tabs.map(id => metaById[id]).filter(Boolean);
   document.getElementById('tabs').innerHTML = tabs.map(t =>
-    `<button class="tab ${currentTab===t.id?'active':''}" onclick="setTab('${t.id}')">${t.label}</button>`
-  ).join('');
+    `<button class="tab ${currentTab===t.id?'active':''}" onclick="setTab('${t.id}')">${t.label}${t.id==='sync'?` <span style="display:inline-block;width:6px;height:6px;border-radius:50%;background:${dotColor};margin-left:4px;"></span>`:''}</button>`
+  ).join('') + `<button class="tab" style="opacity:0.7;" onclick="toggleLayoutPanel()" title="Rearrange tabs and sections">${showLayoutPanel?'✕ Close':'⠿ Customize'}</button>`;
+
+  const panelEl = document.getElementById('layoutPanel');
+  if(!showLayoutPanel){ panelEl.innerHTML=''; panelEl.style.display='none'; return; }
+  panelEl.style.display='block';
+  panelEl.innerHTML = `<div class="card" style="margin-bottom:16px;">
+    <div class="label">Reorder tabs</div>
+    ${tabs.map((t,i)=>`
+      <div class="row" style="justify-content:space-between;padding:5px 0;">
+        <span style="font-size:13px;">${t.label}</span>
+        <div class="row" style="width:auto;gap:4px;">
+          <button class="icon-btn" style="width:26px;height:26px;" ${i===0?'disabled':''} onclick="moveTab('${t.id}',-1)">↑</button>
+          <button class="icon-btn" style="width:26px;height:26px;" ${i===tabs.length-1?'disabled':''} onclick="moveTab('${t.id}',1)">↓</button>
+        </div>
+      </div>`).join('')}
+    <div class="label" style="margin-top:14px;">Reorder Overview sections</div>
+    ${state.layout.overviewSections.map((id,i)=>{
+      const sec = OVERVIEW_SECTIONS_META.find(s=>s.id===id);
+      if(!sec) return '';
+      return `
+      <div class="row" style="justify-content:space-between;padding:5px 0;">
+        <span style="font-size:13px;">${sec.label}</span>
+        <div class="row" style="width:auto;gap:4px;">
+          <button class="icon-btn" style="width:26px;height:26px;" ${i===0?'disabled':''} onclick="moveOverviewSection('${sec.id}',-1)">↑</button>
+          <button class="icon-btn" style="width:26px;height:26px;" ${i===state.layout.overviewSections.length-1?'disabled':''} onclick="moveOverviewSection('${sec.id}',1)">↓</button>
+        </div>
+      </div>`;
+    }).join('')}
+  </div>`;
 }
 
 function renderSync(){
@@ -785,18 +870,18 @@ service cloud.firestore {
 }
 
 function renderOverview(){
+  ensureLayout();
   const md = getMonthData();
   const spent = spentByCategory();
   const leaves = leafCategories();
   const totalAllocated = leaves.reduce((s,c)=>s+Number(md.allocations?.[c.id]||0),0);
   const totalSpent = Object.values(spent).reduce((a,b)=>a+b,0);
-  const unallocated = (md.income||0) - totalAllocated;
-  const hasPrev = !!state.monthly[shiftMonthKey(selectedMonth,-1)];
   const actualIncome = actualIncomeTotal();
-  const net = actualIncome - totalSpent;
-  const savingsRate = actualIncome>0 ? Math.round((net/actualIncome)*100) : null;
   const carry = carryForward(selectedMonth);
   const totalBudget = actualIncome + carry;
+  const unallocated = totalBudget - totalAllocated;
+  const net = actualIncome - cashExpenseTotal();
+  const savingsRate = actualIncome>0 ? Math.round((net/actualIncome)*100) : null;
   const budgetLeft = totalBudget - totalSpent;
 
   const bucketStats = BUCKETS.map(b=>{
@@ -806,90 +891,107 @@ function renderOverview(){
     return {...b, cats, allocated, spent:sp};
   });
 
-  /* ---- Overall Budget section ---- */
-  let html = `<div class="bucket-title" style="margin-top:0;">Overall Budget — ${monthLabelOf(selectedMonth)}</div>`;
-  html += `<div class="grid-cards">
-    <div class="card">
-      <div class="label">Total budget</div>
-      <div class="mono big" style="color:var(--brass);font-size:20px;">${fmt(totalBudget)}</div>
-      <div style="font-size:11px;color:var(--dim);margin-top:4px;">
-        ${fmt(actualIncome)} income this month ${carry!==0 ? (carry>0? '+ '+fmt(carry)+' carried forward' : '− '+fmt(Math.abs(carry))+' carried over as a shortfall') : ''}
-      </div>
-    </div>
-    <div class="card"><div class="label">Carried forward</div>
-      <div class="mono big" style="color:${carry<0?'var(--rust)':'var(--dim)'};">${carry<0?'−':''}${fmt(Math.abs(carry))}</div>
-      <div style="font-size:11px;color:var(--dim);margin-top:4px;">Left over from ${monthLabelOf(shiftMonthKey(selectedMonth,-1))}</div>
-    </div>
-    <div class="card"><div class="label">Allocated budget</div><div class="mono big" style="color:var(--blue)">${fmt(totalAllocated)}</div></div>
-    <div class="card"><div class="label">Spent so far</div><div class="mono big" style="color:${totalSpent>totalBudget?'var(--rust)':'var(--green)'}">${fmt(totalSpent)}</div>
-      <div style="font-size:11px;color:${budgetLeft<0?'var(--rust)':'var(--dim)'};margin-top:4px;">${budgetLeft<0?fmt(Math.abs(budgetLeft))+' over total budget':fmt(budgetLeft)+' of total budget left'}</div>
-    </div>
-  </div>`;
-
-  html += `<div class="grid-cards">
-    <div class="card">
-      <div class="label">Monthly income (planned)</div>
-      <div class="row"><span class="mono" style="color:var(--brass);font-size:18px;">₹</span>
-        <input type="number" id="incomeInput" value="${md.income||''}" placeholder="0"
-          style="background:transparent;border:none;padding:0;font-size:19px;"
-          onchange="setIncome(this.value)"></div>
-      <div style="font-size:11px;color:var(--dim);margin-top:4px;">${fmt(actualIncome)} logged so far</div>
-      ${hasPrev ? `<button class="btn-link" onclick="copyLastMonth()">Copy last month's plan</button>` : ''}
-      ${actualIncome>0 && actualIncome!==(md.income||0) ? `<button class="btn-link" onclick="setIncome(${actualIncome})">Use logged income as plan</button>` : ''}
-    </div>
-    <div class="card"><div class="label">${unallocated<0?'Over-allocated':'Unallocated'}</div><div class="mono big" style="color:${unallocated<0?'var(--rust)':'var(--dim)'}">${fmt(Math.abs(unallocated))}</div></div>
-    <div class="card"><div class="label">Net (logged income − spent)</div>
-      <div class="mono big" style="color:${net<0?'var(--rust)':'var(--green)'}">${net<0?'−':''}${fmt(Math.abs(net))}</div>
-      ${savingsRate!==null ? `<div style="font-size:11px;color:var(--dim);margin-top:4px;">${savingsRate}% savings rate</div>` : ''}
-    </div>
-  </div>`;
-
-  html += `<div class="section-gap">`;
-  bucketStats.forEach(b=>{
-    if(b.cats.length===0) return;
-    const pct = b.allocated>0 ? Math.min(100,(b.spent/b.allocated)*100) : 0;
-    html += `<div style="margin-bottom:14px;">
-      <div class="row" style="margin-bottom:6px;">
-        <span style="width:9px;height:9px;border-radius:2px;background:${b.color};display:inline-block;"></span>
-        <span style="font-weight:600;font-size:13.5px;">${b.label}</span>
-        <span class="mono" style="font-size:12px;color:var(--dim);margin-left:auto;">${fmt(b.spent)} / ${fmt(b.allocated)}</span>
-      </div>
-      <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${b.color};"></div></div>
-    </div>`;
-  });
-  html += `</div>`;
-
-  if(leaves.length===0){
-    html += `<div class="empty">No categories yet. Head to Categories &amp; Budget to create your first envelope.</div>`;
-  } else {
-    BUCKETS.forEach(b=>{
-      const cats = leaves.filter(c=>c.bucket===b.id);
-      if(cats.length===0) return;
-      html += `<div class="bucket-title">${b.label}</div><div class="env-grid">`;
-      cats.forEach(c=>{
-        const allocated = Number(md.allocations?.[c.id]||0);
-        const sp = Number(spent[c.id]||0);
-        const over = sp>allocated && allocated>0;
-        const pct = allocated>0 ? Math.min(100,(sp/allocated)*100) : (sp>0?100:0);
-        const remaining = allocated - sp;
-        html += `<div class="envelope ${over?'over':''}">
-          <div class="row" style="justify-content:space-between;margin-bottom:8px;">
-            <span style="font-weight:600;font-size:14px;">${esc(catFullName(c.id))}</span>
-            ${over?'<span class="warn" style="font-size:13px;">⚠</span>':''}
+  const sections = {
+    budget(){
+      let h = `<div class="bucket-title" style="margin-top:0;">Overall Budget — ${monthLabelOf(selectedMonth)}</div>`;
+      h += `<div class="grid-cards">
+        <div class="card">
+          <div class="label">Total budget</div>
+          <div class="mono big" style="color:var(--brass);font-size:20px;">${fmt(totalBudget)}</div>
+          <div style="font-size:11px;color:var(--dim);margin-top:4px;">
+            ${fmt(actualIncome)} income this month${carry!==0 ? (carry>0? ' + '+fmt(carry)+' carried forward from '+monthLabelOf(shiftMonthKey(selectedMonth,-1)) : ' − '+fmt(Math.abs(carry))+' carried over as a shortfall from '+monthLabelOf(shiftMonthKey(selectedMonth,-1))) : ''}
           </div>
-          <div class="mono row" style="justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:8px;">
-            <span>${fmt(sp)} spent</span><span>${fmt(allocated)} budget</span>
+        </div>
+        <div class="card"><div class="label">Allocated budget</div><div class="mono big" style="color:var(--blue)">${fmt(totalAllocated)}</div></div>
+        <div class="card"><div class="label">Spent so far</div><div class="mono big" style="color:${totalSpent>totalBudget?'var(--rust)':'var(--green)'}">${fmt(totalSpent)}</div>
+          <div style="font-size:11px;color:${budgetLeft<0?'var(--rust)':'var(--dim)'};margin-top:4px;">${budgetLeft<0?fmt(Math.abs(budgetLeft))+' over total budget':fmt(budgetLeft)+' of total budget left'} · includes credit card spend</div>
+        </div>
+      </div>`;
+      h += `<div class="grid-cards">
+        <div class="card"><div class="label">${unallocated<0?'Over-allocated':'Unallocated'}</div><div class="mono big" style="color:${unallocated<0?'var(--rust)':'var(--dim)'}">${fmt(Math.abs(unallocated))}</div></div>
+        <div class="card"><div class="label">Net (income − cash spent, excl. credit cards)</div>
+          <div class="mono big" style="color:${net<0?'var(--rust)':'var(--green)'}">${net<0?'−':''}${fmt(Math.abs(net))}</div>
+          ${savingsRate!==null ? `<div style="font-size:11px;color:var(--dim);margin-top:4px;">${savingsRate}% savings rate</div>` : ''}
+        </div>
+      </div>`;
+      return h;
+    },
+    creditcards(){
+      const cards = creditCardStats();
+      if(cards.length===0) return '';
+      const totalCharged = cards.reduce((s,c)=>s+c.monthCharged,0);
+      const totalOutstanding = cards.reduce((s,c)=>s+c.outstanding,0);
+      let h = `<div class="bucket-title">Credit Card Spends</div>`;
+      h += `<div class="grid-cards">
+        <div class="card"><div class="label">Charged this month — all cards</div><div class="mono big" style="color:var(--brass);">${fmt(totalCharged)}</div></div>
+        <div class="card"><div class="label">Total outstanding — all cards</div><div class="mono big" style="color:${totalOutstanding>0?'var(--rust)':'var(--green)'};">${totalOutstanding>0?fmt(totalOutstanding):'No bills due'}</div></div>
+      </div>`;
+      h += `<div style="margin-bottom:10px;">` + cards.map(c=>`
+        <div class="cat-row">
+          <span class="dot" style="background:${c.color};"></span>
+          <div style="flex:1;">
+            <div style="font-size:13.5px;font-weight:500;">${esc(c.name)}${c.billDueDay?` <span style="font-size:11px;color:var(--dim);font-weight:400;">— due on the ${c.billDueDay}${c.billDueDay===1?'st':c.billDueDay===2?'nd':c.billDueDay===3?'rd':'th'}</span>`:''}</div>
+            <div style="font-size:12px;margin-top:2px;color:var(--dim);">${fmt(c.monthCharged)} charged this month</div>
           </div>
-          <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${over?'var(--rust)':c.color};"></div></div>
-          <div class="mono" style="margin-top:8px;font-size:12px;color:${over?'var(--rust)':'var(--dim)'};">
-            ${over ? fmt(Math.abs(remaining))+' over' : fmt(remaining)+' left'}
+          <span class="mono" style="color:${c.outstanding>0?'var(--rust)':'var(--green)'};">${c.outstanding>0?fmt(c.outstanding)+' due':'No bill due'}</span>
+        </div>`).join('') + `</div>`;
+      h += `<div style="font-size:11px;color:var(--dim);margin-bottom:10px;">Credit card spending still counts against your categories and "Spent so far" above, but isn't subtracted from your total budget's cash — that only happens once you pay it off with a Transfer from a bank account to the card.</div>`;
+      return h;
+    },
+    buckets(){
+      let h = `<div class="section-gap">`;
+      bucketStats.forEach(b=>{
+        if(b.cats.length===0) return;
+        const pct = b.allocated>0 ? Math.min(100,(b.spent/b.allocated)*100) : 0;
+        h += `<div style="margin-bottom:14px;">
+          <div class="row" style="margin-bottom:6px;">
+            <span style="width:9px;height:9px;border-radius:2px;background:${b.color};display:inline-block;"></span>
+            <span style="font-weight:600;font-size:13.5px;">${b.label}</span>
+            <span class="mono" style="font-size:12px;color:var(--dim);margin-left:auto;">${fmt(b.spent)} / ${fmt(b.allocated)}</span>
           </div>
+          <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${b.color};"></div></div>
         </div>`;
       });
-      html += `</div>`;
-    });
-  }
-  return html;
+      h += `</div>`;
+      return h;
+    },
+    envelopes(){
+      let h = '';
+      if(leaves.length===0){
+        h += `<div class="empty">No categories yet. Head to Categories &amp; Budget to create your first envelope.</div>`;
+      } else {
+        BUCKETS.forEach(b=>{
+          const cats = leaves.filter(c=>c.bucket===b.id);
+          if(cats.length===0) return;
+          h += `<div class="bucket-title">${b.label}</div><div class="env-grid">`;
+          cats.forEach(c=>{
+            const allocated = Number(md.allocations?.[c.id]||0);
+            const sp = Number(spent[c.id]||0);
+            const over = sp>allocated && allocated>0;
+            const pct = allocated>0 ? Math.min(100,(sp/allocated)*100) : (sp>0?100:0);
+            const remaining = allocated - sp;
+            h += `<div class="envelope ${over?'over':''}">
+              <div class="row" style="justify-content:space-between;margin-bottom:8px;">
+                <span style="font-weight:600;font-size:14px;">${esc(catFullName(c.id))}</span>
+                ${over?'<span class="warn" style="font-size:13px;">⚠</span>':''}
+              </div>
+              <div class="mono row" style="justify-content:space-between;font-size:12px;color:var(--dim);margin-bottom:8px;">
+                <span>${fmt(sp)} spent</span><span>${fmt(allocated)} budget</span>
+              </div>
+              <div class="bar-bg"><div class="bar-fill" style="width:${pct}%;background:${over?'var(--rust)':c.color};"></div></div>
+              <div class="mono" style="margin-top:8px;font-size:12px;color:${over?'var(--rust)':'var(--dim)'};">
+                ${over ? fmt(Math.abs(remaining))+' over' : fmt(remaining)+' left'}
+              </div>
+            </div>`;
+          });
+          h += `</div>`;
+        });
+      }
+      return h;
+    },
+  };
+
+  return state.layout.overviewSections.map(id => sections[id] ? sections[id]() : '').join('');
 }
 
 function categoryRowHtml(c, spent, md, indent){
@@ -926,13 +1028,14 @@ function renderCategories(){
   const spent = spentByCategory();
   const leaves = leafCategories();
   const totalAllocated = leaves.reduce((s,c)=>s+Number(md.allocations?.[c.id]||0),0);
-  const remaining = (md.income||0) - totalAllocated;
+  const totalBudget = totalBudgetFor(selectedMonth);
+  const remaining = totalBudget - totalAllocated;
 
   let html = `<div class="flex-between" style="margin-bottom:14px;">
     <div class="mono" style="font-size:13px;color:${remaining<0?'var(--rust)':'var(--dim)'};">
-      ${remaining<0 ? fmt(Math.abs(remaining))+' over-allocated' : fmt(remaining)+' left to allocate'} of ${fmt(md.income||0)}
+      ${remaining<0 ? fmt(Math.abs(remaining))+' over-allocated' : fmt(remaining)+' left to allocate'} of ${fmt(totalBudget)} total budget
     </div>
-    <button class="btn-secondary" onclick="distributeEvenly()">Split income evenly</button>
+    <button class="btn-secondary" onclick="distributeEvenly()">Split total budget evenly</button>
   </div>`;
 
   if(state.categories.length===0){
@@ -966,7 +1069,10 @@ function renderCategories(){
 }
 
 function renderAccounts(){
-  let html = `<div class="bucket-title" style="margin-top:0;">Accounts</div>`;
+  let html = `<div class="bucket-title" style="margin-top:0;">Accounts</div>
+    <div style="font-size:12px;color:var(--dim);margin-bottom:14px;">
+      One list covers everything money moves through — bank accounts, cash, credit cards, or anything you'd have called a "payment method" before (UPI, a specific card, etc.) — just add it as its own account below.
+    </div>`;
   if(state.accounts.length===0){
     html += `<div class="empty" style="margin-bottom:16px;">No accounts yet — add one below.</div>`;
   } else {
@@ -981,6 +1087,9 @@ function renderAccounts(){
       } else {
         statusHtml = `<span class="mono" style="color:${bal<0?'var(--rust)':'var(--dim)'};">Balance: ${bal<0?'−':''}${fmt(Math.abs(bal))}</span>`;
       }
+      const details = [];
+      if(isCredit) details.push(a.billDueDay ? `Bill due on the ${a.billDueDay}${a.billDueDay===1?'st':a.billDueDay===2?'nd':a.billDueDay===3?'rd':'th'}` : null);
+      if(a.note) details.push(esc(a.note));
       return `
       <div class="cat-row">
         <span class="dot" style="background:${a.color};"></span>
@@ -988,19 +1097,21 @@ function renderAccounts(){
           <div style="font-size:13.5px;font-weight:500;">${esc(a.name)} ${isCredit?'<span style="font-size:10px;color:var(--dim);text-transform:uppercase;">credit card</span>':''}
             <button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="renameAccount('${a.id}')">rename</button>
             <button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="setAccountOpeningBalance('${a.id}')">${isCredit?'set opening owed':'set opening balance'}</button>
+            ${isCredit ? `<button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="setAccountBillDueDay('${a.id}')">set bill due date</button>` : ''}
+            <button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="setAccountNote('${a.id}')">${a.note?'edit note':'add note'}</button>
           </div>
-          <div style="font-size:12px;margin-top:2px;">${statusHtml}</div>
+          <div style="font-size:12px;margin-top:2px;">${statusHtml}${details.filter(Boolean).length ? ' · '+details.filter(Boolean).join(' · ') : ''}</div>
         </div>
         ${state.accounts.length>1 ? `<button class="del-btn" onclick="if(confirm('Delete this account? Transactions using it will show as unassigned.')) deleteAccount('${a.id}')">🗑</button>` : ''}
       </div>`;
     }).join('') + `</div>`;
   }
-  html += `<div class="card section-gap">
+  html += `<div class="card">
     <div class="label">New account</div>
     <div class="row" style="flex-wrap:wrap;gap:10px;">
-      <input id="newAccName" type="text" placeholder="e.g. HDFC Savings, or Credit Card A" style="flex:1;min-width:140px;">
+      <input id="newAccName" type="text" placeholder="e.g. HDFC Savings, UPI, or Credit Card A" style="flex:1;min-width:140px;">
       <select id="newAccType" style="width:auto;min-width:150px;">
-        <option value="standard">Bank / Cash account</option>
+        <option value="standard">Bank / Cash / other</option>
         <option value="credit">Credit card (bill-based)</option>
       </select>
       <div class="row" style="width:auto;">
@@ -1015,28 +1126,7 @@ function renderAccounts(){
     <div style="font-size:11px;color:var(--dim);margin-top:8px;">
       Spending charged to a "credit card" account doesn't reduce any bank balance — it builds up as a bill on that card instead.
       To pay it off, log a <b>Transfer</b> transaction from your bank account to the credit card account for the bill amount.
-    </div>
-  </div>`;
-
-  html += `<div class="bucket-title">Payment methods</div>`;
-  if(state.paymentMethods.length===0){
-    html += `<div class="empty" style="margin-bottom:16px;">No payment methods yet — add one below.</div>`;
-  } else {
-    html += `<div style="margin-bottom:16px;">` + state.paymentMethods.map(m=>`
-      <div class="cat-row">
-        <div style="flex:1;">
-          <div style="font-size:13.5px;font-weight:500;">${esc(m.name)}
-            <button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="renamePaymentMethod('${m.id}')">rename</button>
-          </div>
-        </div>
-        <button class="del-btn" onclick="if(confirm('Delete this payment method? Transactions using it will show as unassigned.')) deletePaymentMethod('${m.id}')">🗑</button>
-      </div>`).join('') + `</div>`;
-  }
-  html += `<div class="card">
-    <div class="label">New payment method</div>
-    <div class="row" style="flex-wrap:wrap;gap:10px;">
-      <input id="newMethodName" type="text" placeholder="e.g. PayPal" style="flex:1;min-width:140px;">
-      <button class="btn-primary" onclick="addPaymentMethod()">+ Add</button>
+      Once an account exists, use "set bill due date" (credit cards) or "add note" to record other details, like a due date or account number.
     </div>
   </div>`;
   return html;
@@ -1065,7 +1155,6 @@ function renderTransactions(){
   const monthIncome = actualIncomeTotal(), monthExpense = actualExpenseTotal();
   const monthTransferred = txForMonth().filter(t=>txType_(t)==='transfer').reduce((s,t)=>s+Number(t.amount||0),0);
   const accountOpts = `<option value="">Account…</option>` + state.accounts.map(a=>`<option value="${a.id}">${esc(a.name)}${a.type==='credit'?' (credit card)':''}</option>`).join('');
-  const methodOpts = `<option value="">Method…</option>` + state.paymentMethods.map(m=>`<option value="${m.id}">${esc(m.name)}</option>`).join('');
 
   /* ---- Add-transaction card with Expense / Income / Transfer toggle ---- */
   let html = `<div class="card" style="margin-bottom:20px;">
@@ -1105,8 +1194,7 @@ function renderTransactions(){
         <span class="mono" style="color:var(--dim);">₹</span>
         <input id="txAmount" type="number" placeholder="Amount" style="width:95px;">
       </div>
-      <select id="txAccount" style="width:auto;min-width:110px;">${accountOpts}</select>
-      <select id="txMethod" style="width:auto;min-width:110px;">${methodOpts}</select>
+      <select id="txAccount" style="width:auto;min-width:150px;">${accountOpts}</select>
       <input id="txNote" type="text" placeholder="Note (optional)" style="flex:1;min-width:120px;">
       <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--dim);width:auto;white-space:nowrap;">
         <input id="txRecurring" type="checkbox" style="width:auto;"> Repeats monthly
@@ -1121,8 +1209,7 @@ function renderTransactions(){
         <span class="mono" style="color:var(--dim);">₹</span>
         <input id="txAmount" type="number" placeholder="Amount" style="width:95px;">
       </div>
-      <select id="txAccount" style="width:auto;min-width:110px;">${accountOpts}</select>
-      <select id="txMethod" style="width:auto;min-width:110px;">${methodOpts}</select>
+      <select id="txAccount" style="width:auto;min-width:150px;">${accountOpts}</select>
       <input id="txNote" type="text" placeholder="Note (optional)" style="flex:1;min-width:130px;">
       <label style="display:flex;align-items:center;gap:5px;font-size:11.5px;color:var(--dim);width:auto;white-space:nowrap;">
         <input id="txRecurring" type="checkbox" style="width:auto;"> Repeats monthly
@@ -1186,7 +1273,7 @@ function renderTransactions(){
       const isTransfer = type==='transfer';
       const label = isTransfer ? `${accountName(t.fromAccountId)} → ${accountName(t.toAccountId)}` : isIncome ? (t.source||'Other') : catName(t.catId);
       const dotColor = isTransfer ? 'var(--blue)' : isIncome ? 'var(--green)' : catColor(t.catId);
-      const tags = isTransfer ? '' : [t.accountId?accountName(t.accountId):null, t.methodId?methodName(t.methodId):null].filter(Boolean).join(' · ');
+      const tags = isTransfer ? '' : (t.accountId ? accountName(t.accountId) : '');
       const amountColor = isTransfer ? 'var(--blue)' : isIncome ? 'var(--green)' : 'var(--paper)';
       const sign = isTransfer ? '⇄' : isIncome ? '+' : '−';
       return `
