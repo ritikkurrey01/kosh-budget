@@ -1051,6 +1051,9 @@ function renderOverview(){
   const spent = spentByCategory();
   const leaves = leafCategories();
   const totalAllocated = leaves.reduce((s,c)=>s+ownAllocationForTotal(c, md, spent),0);
+  const totalSpent = Object.values(spent).reduce((a,b)=>a+b,0);
+  const actualIncome = actualIncomeTotal();
+  const carry = carryForward(selectedMonth);
   const totalBudget = actualIncome + carry;
   const unallocated = totalBudget - totalAllocated;
   const net = actualIncome - cashExpenseTotal();
@@ -1232,6 +1235,8 @@ function renderCategories(){
   const spent = spentByCategory();
   const leaves = leafCategories();
   const totalAllocated = leaves.reduce((s,c)=>s+ownAllocationForTotal(c, md, spent),0);
+  const totalBudget = totalBudgetFor(selectedMonth);
+  const remaining = totalBudget - totalAllocated;
 
   let html = `<div class="flex-between" style="margin-bottom:14px;">
     <div class="mono" style="font-size:13px;color:${remaining<0?'var(--rust)':'var(--dim)'};">
