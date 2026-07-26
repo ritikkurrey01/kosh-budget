@@ -529,12 +529,21 @@ function setAllocation(catId, val){
 }
 function effectiveAllocation(cat, md, spentMap){
   if(cat.fundedBy && cat.fundedBy.length){
-    return cat.fundedBy.reduce((s,srcId)=>{
+    const fundedSum = cat.fundedBy.reduce((s,srcId)=>{
       const srcAlloc = Number(md.allocations?.[srcId]||0);
       const srcSpent = Number(spentMap[srcId]||0);
       return s + (srcAlloc - srcSpent);
     },0);
+    return fundedSum + Number(cat.fundedExtra||0);
   }
+  return Number(md.allocations?.[cat.id]||0);
+}
+// Used whenever multiple categories' allocations are SUMMED into a total (overall allocated,
+// bucket totals, etc). A funded category's leftover-based amount already lives inside its
+// source categories' own allocations — adding the funded total again would double-count that
+// money. Only its extra fixed top-up (if any) is genuinely new money on top of the sources.
+function ownAllocationForTotal(cat, md, spentMap){
+  if(cat.fundedBy && cat.fundedBy.length) return Number(cat.fundedExtra||0);
   return Number(md.allocations?.[cat.id]||0);
 }
 function distributeEvenly(){
@@ -647,7 +656,7 @@ function renderFundingModal(){
     <div class="card" style="max-width:400px;width:100%;max-height:78vh;overflow-y:auto;">
       <div class="label">Auto-fund "${esc(c.name)}" from leftover of…</div>
       <div style="font-size:11.5px;color:var(--dim);margin-bottom:10px;">
-        Pick one or more categories. Whatever's left unspent in them (allocated minus spent) flows into this category's budget automatically each month.
+        Pick one or more categories. Whatever's left unspent in them (allocated minus spent) flows into this category's budget automatically each month. You can also add a fixed extra amount on top afterward, back on the category row.
       </div>
       ${others.length===0 ? `<div class="empty">No other categories to choose from yet.</div>` : others.map(o=>`
         <label style="display:flex;align-items:center;gap:10px;padding:10px 6px;border-bottom:1px solid var(--line);font-size:13.5px;cursor:pointer;">
@@ -661,6 +670,11 @@ function renderFundingModal(){
       </div>
     </div>
   </div>`;
+}
+function setFundedExtra(id, val){
+  const c = catById(id); if(!c) return;
+  c.fundedExtra = Number(val)||0;
+  save(); renderAll();
 }
 function toggleCategoryRecurring(id){
   const c = catById(id); if(!c) return;
@@ -1036,10 +1050,7 @@ function renderOverview(){
   const md = getMonthData();
   const spent = spentByCategory();
   const leaves = leafCategories();
-  const totalAllocated = leaves.reduce((s,c)=>s+effectiveAllocation(c, md, spent),0);
-  const totalSpent = Object.values(spent).reduce((a,b)=>a+b,0);
-  const actualIncome = actualIncomeTotal();
-  const carry = carryForward(selectedMonth);
+  const totalAllocated = leaves.reduce((s,c)=>s+ownAllocationForTotal(c, md, spent),0);
   const totalBudget = actualIncome + carry;
   const unallocated = totalBudget - totalAllocated;
   const net = actualIncome - cashExpenseTotal();
@@ -1048,7 +1059,7 @@ function renderOverview(){
 
   const bucketStats = BUCKETS.map(b=>{
     const cats = leaves.filter(c=>c.bucket===b.id);
-    const allocated = cats.reduce((s,c)=>s+effectiveAllocation(c, md, spent),0);
+    const allocated = cats.reduce((s,c)=>s+ownAllocationForTotal(c, md, spent),0);
     const sp = cats.reduce((s,c)=>s+Number(spent[c.id]||0),0);
     return {...b, cats, allocated, spent:sp};
   });
@@ -1196,7 +1207,12 @@ function categoryRowHtml(c, spent, md, indent){
     ${isLeaf ? `
     <div class="row" style="flex-wrap:wrap;margin-top:9px;gap:10px;">
       ${isFunded
-        ? `<span class="mono" style="color:${computedAlloc<0?'var(--rust)':'var(--blue)'};font-size:13.5px;">${fmt(computedAlloc)} budget</span>`
+        ? `<span class="mono" style="color:${computedAlloc<0?'var(--rust)':'var(--blue)'};font-size:13.5px;">${fmt(computedAlloc)} total</span>
+           <div class="row" style="width:auto;">
+             <span class="mono" style="color:var(--dim);font-size:11px;">+ ₹</span>
+             <input type="number" style="width:90px;" value="${c.fundedExtra ?? ''}" placeholder="0"
+               onchange="setFundedExtra('${c.id}', this.value)" title="Extra fixed amount on top of the auto-funded leftover">
+           </div>`
         : `<div class="row" style="width:auto;">
             <span class="mono" style="color:var(--dim);font-size:13px;">₹</span>
             <input type="number" style="width:100px;" value="${md.allocations?.[c.id] ?? ''}" placeholder="0"
@@ -1204,7 +1220,7 @@ function categoryRowHtml(c, spent, md, indent){
           </div>`}
       <button class="btn-link" style="margin:0;font-size:11px;" onclick="openFundingModal('${c.id}')">${isFunded?'edit funding':'auto-fund from…'}</button>
     </div>
-    ${isFunded ? `<div style="font-size:10.5px;color:var(--dim);margin-top:5px;">auto-funded from leftover of ${esc(c.fundedBy.map(fid=>catFullName(fid)).join(' + '))}</div>` : ''}
+    ${isFunded ? `<div style="font-size:10.5px;color:var(--dim);margin-top:5px;">auto-funded from leftover of ${esc(c.fundedBy.map(fid=>catFullName(fid)).join(' + '))}${c.fundedExtra ? ' + '+fmt(Number(c.fundedExtra))+' extra' : ''}</div>` : ''}
     ` : `<div style="font-size:11px;color:var(--dim);margin-top:9px;">Group category — its budget lives on the subcategories below.</div>`}
 
     ${!c.parentId ? `<button class="btn-secondary" style="margin-top:9px;align-self:flex-start;" onclick="addSubcategory('${c.id}')">+ Subcategory</button>` : ''}
@@ -1215,9 +1231,7 @@ function renderCategories(){
   const md = getMonthData();
   const spent = spentByCategory();
   const leaves = leafCategories();
-  const totalAllocated = leaves.reduce((s,c)=>s+effectiveAllocation(c, md, spent),0);
-  const totalBudget = totalBudgetFor(selectedMonth);
-  const remaining = totalBudget - totalAllocated;
+  const totalAllocated = leaves.reduce((s,c)=>s+ownAllocationForTotal(c, md, spent),0);
 
   let html = `<div class="flex-between" style="margin-bottom:14px;">
     <div class="mono" style="font-size:13px;color:${remaining<0?'var(--rust)':'var(--dim)'};">
@@ -1251,7 +1265,7 @@ function renderCategories(){
       </div>
       <button class="btn-primary" onclick="addCategory()">+ Add</button>
     </div>
-    <div style="font-size:11px;color:var(--dim);margin-top:8px;">Use "+ Subcategory" on a top-level category to add one under it — subcategories can sit in a different bucket than their parent. "Repeats monthly" carries this month's amount forward automatically, so you don't have to retype it each month. The ↑/↓ arrows reorder categories, and "auto-fund from…" opens a checklist to fund a category from what's left over in others instead of a fixed number.</div>
+    <div style="font-size:11px;color:var(--dim);margin-top:8px;">Use "+ Subcategory" on a top-level category to add one under it — subcategories can sit in a different bucket than their parent. "Repeats monthly" carries this month's amount forward automatically, so you don't have to retype it each month. The ↑/↓ arrows reorder categories, and "auto-fund from…" opens a checklist to fund a category from what's left over in others instead of a fixed number — add a "+ ₹ extra" amount alongside it for a fixed top-up on top of that leftover. Auto-funded amounts aren't counted again in the overall allocated total, since that money is already counted in its source categories.</div>
   </div>`;
 
   html += `<div class="card">
