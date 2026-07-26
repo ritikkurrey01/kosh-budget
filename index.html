@@ -354,7 +354,7 @@ function randomSyncCode(){
 function migrateState(parsed){
   if(parsed.categories?.length){
     // ensure every category has a parentId field (old data predates subcategories)
-    state.categories = parsed.categories.map(c => ({parentId:null, ...c}));
+    state.categories = parsed.categories.map(c => ({parentId:null, fundedBy:[], ...c}));
   }
   if(parsed.accounts?.length) state.accounts = parsed.accounts.map(a => ({type:'standard', openingBalance:0, ...a}));
   if(parsed.monthly) state.monthly = parsed.monthly;
@@ -495,14 +495,26 @@ function shiftMonth(delta){ selectedMonth = shiftMonthKey(selectedMonth, delta);
 function setTab(t){ currentTab = t; renderAll(); }
 
 function setAllocation(catId, val){
+  const c = catById(catId);
+  if(c && c.fundedBy && c.fundedBy.length) return; // auto-funded — not manually editable
   const cur = state.monthly[selectedMonth] || {allocations:{}};
   state.monthly[selectedMonth] = {...cur, allocations:{...cur.allocations, [catId]: Number(val)||0}};
   save(); renderAll();
 }
+function effectiveAllocation(cat, md, spentMap){
+  if(cat.fundedBy && cat.fundedBy.length){
+    return cat.fundedBy.reduce((s,srcId)=>{
+      const srcAlloc = Number(md.allocations?.[srcId]||0);
+      const srcSpent = Number(spentMap[srcId]||0);
+      return s + (srcAlloc - srcSpent);
+    },0);
+  }
+  return Number(md.allocations?.[cat.id]||0);
+}
 function distributeEvenly(){
   if(state.categories.length===0) return;
   const total = totalBudgetFor(selectedMonth);
-  const cats = leafCategories();
+  const cats = leafCategories().filter(c=>!(c.fundedBy&&c.fundedBy.length)); // auto-funded categories get their number from their sources, not a share
   if(cats.length===0) return;
   const each = Math.floor(total/cats.length);
   const cur = state.monthly[selectedMonth] || {allocations:{}};
@@ -580,12 +592,26 @@ function changeCategoryBucket(id, bucket){
   const c = catById(id); if(!c) return;
   c.bucket = bucket; save(); renderAll();
 }
+function setCategoryFunding(id){
+  const c = catById(id); if(!c) return;
+  const others = leafCategories().filter(x=>x.id!==id);
+  const current = (c.fundedBy||[]).map(fid=>catFullName(fid)).join(', ');
+  const input = prompt(`Which categories' leftover money (allocated minus spent) should fund "${c.name}" each month?\nType exact names separated by commas, or leave blank to turn off auto-funding.\n\nAvailable: ${others.map(x=>x.name).join(', ')}`, current);
+  if(input===null) return;
+  if(input.trim()===''){ c.fundedBy = []; save(); renderAll(); return; }
+  const names = input.split(',').map(s=>s.trim().toLowerCase()).filter(Boolean);
+  const matched = others.filter(x=>names.includes(x.name.toLowerCase()));
+  if(matched.length===0){ alert('No matching category names found — check spelling.'); return; }
+  c.fundedBy = matched.map(x=>x.id);
+  save(); renderAll();
+}
 let confirmDeleteId = null;
 function askDeleteCategory(id){ confirmDeleteId = id; renderAll(); }
 function cancelDelete(){ confirmDeleteId = null; renderAll(); }
 function deleteCategory(id){
   const idsToRemove = new Set([id, ...childrenOf(id).map(c=>c.id)]);
   state.categories = state.categories.filter(c=>!idsToRemove.has(c.id));
+  state.categories.forEach(c=>{ if(c.fundedBy) c.fundedBy = c.fundedBy.filter(fid=>!idsToRemove.has(fid)); });
   state.transactions = state.transactions.filter(t=>!idsToRemove.has(t.catId));
   state.recurringTemplates = (state.recurringTemplates||[]).filter(r=>!(r.type==='expense' && idsToRemove.has(r.catId)));
   Object.keys(state.monthly).forEach(k=>{
@@ -595,6 +621,52 @@ function deleteCategory(id){
   });
   confirmDeleteId = null;
   save(); renderAll();
+}
+
+/* ---------------- Reference budget import ---------------- */
+const REFERENCE_BUDGET_CATS = [
+  {name:'Rent', bucket:'safety', amount:16000},
+  {name:'Electricity bill', bucket:'regular', amount:2000},
+  {name:'Travel (to and fro office)', bucket:'regular', amount:3000},
+  {name:'Food', bucket:'regular', amount:3000},
+  {name:'Medical', bucket:'safety', amount:1000},
+  {name:'Savings-A', bucket:'long', amount:10000},
+  {name:'Savings-B', bucket:'safety', amount:5000},
+  {name:'Personal expenses', bucket:'short', amount:5000},
+  {name:'Social Life', bucket:'short', amount:5000},
+];
+const REFERENCE_BUDGET_FUNDED = [
+  {name:'Other Expenses', bucket:'regular', fundedByNames:['Travel (to and fro office)','Food']},
+  {name:'Emergency Savings', bucket:'safety', fundedByNames:['Electricity bill','Social Life']},
+  {name:'Savings-C', bucket:'safety', fundedByNames:['Medical','Personal expenses']},
+];
+function loadReferenceBudget(){
+  if(!confirm(`Set up categories to match the reference budget sheet?\n\nCategories with a matching name already in your list will just have their bucket and this month's allocation updated. Anything missing gets added. Nothing is deleted.`)) return;
+  const findOrCreate = (name, bucket) => {
+    let c = leafCategories().find(x=>x.name.toLowerCase()===name.toLowerCase());
+    if(!c){
+      c = {id:uid(), name, bucket, color:SWATCHES[state.categories.length % SWATCHES.length], parentId:null, fundedBy:[]};
+      state.categories.push(c);
+    } else {
+      c.bucket = bucket;
+    }
+    return c;
+  };
+  const cur = state.monthly[selectedMonth] || {allocations:{}};
+  const allocations = {...cur.allocations};
+  REFERENCE_BUDGET_CATS.forEach(r=>{
+    const c = findOrCreate(r.name, r.bucket);
+    allocations[c.id] = r.amount;
+  });
+  REFERENCE_BUDGET_FUNDED.forEach(r=>{
+    const c = findOrCreate(r.name, r.bucket);
+    c.fundedBy = r.fundedByNames.map(n => leafCategories().find(x=>x.name.toLowerCase()===n.toLowerCase())?.id).filter(Boolean);
+  });
+  state.monthly[selectedMonth] = {...cur, allocations};
+  if(!state.accounts.some(a=>a.type==='credit')){
+    state.accounts.push({id:uid(), name:'Credit Card', color:'#D98A70', type:'credit', openingBalance:0, note:"Bill reflects last month's spend"});
+  }
+  save(); currentTab='categories'; renderAll();
 }
 
 /* ---------------- Accounts ---------------- */
@@ -874,7 +946,7 @@ function renderOverview(){
   const md = getMonthData();
   const spent = spentByCategory();
   const leaves = leafCategories();
-  const totalAllocated = leaves.reduce((s,c)=>s+Number(md.allocations?.[c.id]||0),0);
+  const totalAllocated = leaves.reduce((s,c)=>s+effectiveAllocation(c, md, spent),0);
   const totalSpent = Object.values(spent).reduce((a,b)=>a+b,0);
   const actualIncome = actualIncomeTotal();
   const carry = carryForward(selectedMonth);
@@ -886,7 +958,7 @@ function renderOverview(){
 
   const bucketStats = BUCKETS.map(b=>{
     const cats = leaves.filter(c=>c.bucket===b.id);
-    const allocated = cats.reduce((s,c)=>s+Number(md.allocations?.[c.id]||0),0);
+    const allocated = cats.reduce((s,c)=>s+effectiveAllocation(c, md, spent),0);
     const sp = cats.reduce((s,c)=>s+Number(spent[c.id]||0),0);
     return {...b, cats, allocated, spent:sp};
   });
@@ -965,7 +1037,7 @@ function renderOverview(){
           if(cats.length===0) return;
           h += `<div class="bucket-title">${b.label}</div><div class="env-grid">`;
           cats.forEach(c=>{
-            const allocated = Number(md.allocations?.[c.id]||0);
+            const allocated = effectiveAllocation(c, md, spent);
             const sp = Number(spent[c.id]||0);
             const over = sp>allocated && allocated>0;
             const pct = allocated>0 ? Math.min(100,(sp/allocated)*100) : (sp>0?100:0);
@@ -997,11 +1069,14 @@ function renderOverview(){
 function categoryRowHtml(c, spent, md, indent){
   const sp = spent[c.id]||0;
   const isLeaf = childrenOf(c.id).length===0;
+  const isFunded = c.fundedBy && c.fundedBy.length>0;
+  const computedAlloc = isFunded ? effectiveAllocation(c, md, spent) : null;
   return `<div class="cat-row" style="${indent?`margin-left:${indent}px;`:''}">
     <span class="dot" style="background:${c.color};"></span>
     <div style="flex:1;min-width:90px;">
       <div style="font-size:13.5px;font-weight:500;">${esc(c.name)}
         <button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="renameCategory('${c.id}')">rename</button>
+        ${isLeaf ? `<button class="btn-link" style="display:inline;margin:0 0 0 6px;font-size:11px;" onclick="setCategoryFunding('${c.id}')">${isFunded?'edit funding':'auto-fund from…'}</button>` : ''}
       </div>
       <div class="row" style="width:auto;margin-top:3px;">
         <select style="width:auto;font-size:11px;padding:3px 7px;" onchange="changeCategoryBucket('${c.id}', this.value)">
@@ -1009,12 +1084,17 @@ function categoryRowHtml(c, spent, md, indent){
         </select>
         <span style="font-size:11px;color:var(--dim);">${fmt(sp)} spent</span>
       </div>
+      ${isFunded ? `<div style="font-size:10.5px;color:var(--dim);margin-top:2px;">auto-funded from leftover of ${esc(c.fundedBy.map(fid=>catFullName(fid)).join(' + '))}</div>` : ''}
     </div>
-    ${isLeaf ? `<div class="row" style="width:auto;">
-      <span class="mono" style="color:var(--dim);font-size:13px;">₹</span>
-      <input type="number" style="width:85px;" value="${md.allocations?.[c.id] ?? ''}" placeholder="0"
-        onchange="setAllocation('${c.id}', this.value)">
-    </div>` : `<span style="font-size:11px;color:var(--dim);width:auto;">group</span>`}
+    ${isLeaf
+      ? (isFunded
+          ? `<div class="row" style="width:auto;"><span class="mono" style="color:${computedAlloc<0?'var(--rust)':'var(--blue)'};font-size:13px;">${fmt(computedAlloc)}</span></div>`
+          : `<div class="row" style="width:auto;">
+              <span class="mono" style="color:var(--dim);font-size:13px;">₹</span>
+              <input type="number" style="width:85px;" value="${md.allocations?.[c.id] ?? ''}" placeholder="0"
+                onchange="setAllocation('${c.id}', this.value)">
+            </div>`)
+      : `<span style="font-size:11px;color:var(--dim);width:auto;">group</span>`}
     ${!c.parentId ? `<button class="btn-link" style="display:inline;margin:0;font-size:11px;" onclick="addSubcategory('${c.id}')">+ sub</button>` : ''}
     ${confirmDeleteId===c.id
       ? `<button class="icon-btn" style="background:var(--rustDim);border-color:var(--rust);" onclick="deleteCategory('${c.id}')">✓</button>
@@ -1027,7 +1107,7 @@ function renderCategories(){
   const md = getMonthData();
   const spent = spentByCategory();
   const leaves = leafCategories();
-  const totalAllocated = leaves.reduce((s,c)=>s+Number(md.allocations?.[c.id]||0),0);
+  const totalAllocated = leaves.reduce((s,c)=>s+effectiveAllocation(c, md, spent),0);
   const totalBudget = totalBudgetFor(selectedMonth);
   const remaining = totalBudget - totalAllocated;
 
@@ -1051,7 +1131,7 @@ function renderCategories(){
     html += `</div>`;
   }
 
-  html += `<div class="card">
+  html += `<div class="card" style="margin-bottom:16px;">
     <div class="label">New category</div>
     <div class="row" style="flex-wrap:wrap;gap:10px;">
       <input id="newCatName" type="text" placeholder="e.g. Dining out" style="flex:1;min-width:140px;">
@@ -1063,7 +1143,15 @@ function renderCategories(){
       </div>
       <button class="btn-primary" onclick="addCategory()">+ Add</button>
     </div>
-    <div style="font-size:11px;color:var(--dim);margin-top:8px;">Use "+ sub" on a top-level category to add a subcategory under it — subcategories can be reassigned to a different bucket independently.</div>
+    <div style="font-size:11px;color:var(--dim);margin-top:8px;">Use "+ sub" on a top-level category to add a subcategory under it — subcategories can be reassigned to a different bucket independently. "auto-fund from…" lets a category's monthly budget be computed automatically from what's left over in one or more other categories, instead of a fixed number.</div>
+  </div>`;
+
+  html += `<div class="card">
+    <div class="label">Reference budget</div>
+    <div style="font-size:12px;color:var(--dim);margin-bottom:8px;">
+      Set up Rent, Electricity bill, Travel, Food, Medical, Savings-A/B/C, Personal expenses, Social Life, and Other Expenses in one go, matching the reference sheet's amounts and auto-funding rules (Other Expenses ← Travel + Food leftover, Emergency Savings ← Electricity + Social Life leftover, Savings-C ← Medical + Personal expenses leftover).
+    </div>
+    <button class="btn-secondary" onclick="loadReferenceBudget()">Set up from reference budget</button>
   </div>`;
   return html;
 }
@@ -1330,7 +1418,7 @@ function renderAnalysis(){
   const maxVal = Math.max(1, ...trend.map(t=>Math.max(t.income,t.spent)));
 
   const overspent = state.categories.map(c=>({
-    ...c, allocated: md.allocations?.[c.id]||0, spent: spent[c.id]||0
+    ...c, allocated: effectiveAllocation(c, md, spent), spent: spent[c.id]||0
   })).filter(c=>c.allocated>0 && c.spent>c.allocated)
     .sort((a,b)=>(b.spent-b.allocated)-(a.spent-a.allocated));
 
